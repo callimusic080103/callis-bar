@@ -1,80 +1,131 @@
-from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session
+from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_from_directory
 import json
 import os
 import requests
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.secret_key = 'super_secret_key_1234'
 
 # ==========================================
-# ⭐️ 텔레그램 봇 설정 (여기에 본인 토큰 입력)
+# 설정값 (Render 환경 변수에서 읽어옴)
 # ==========================================
-TELEGRAM_TOKEN = "여기에_봇_토큰_입력"
-TELEGRAM_CHAT_ID = "여기에_챗_ID_입력"
+BARK_KEY = os.environ.get("BARK_KEY", "")
+ADMIN_PIN = os.environ.get("ADMIN_PIN", "0907")
+app.secret_key = os.environ.get("SECRET_KEY", "change-me-please")
 
-# ⭐️ 관리자 핀번호 (0907로 변경)
-ADMIN_PIN = "0907"
 MENU_FILE = 'menu.json'
-
-# ⭐️ 이미지 업로드 폴더 설정
 UPLOAD_FOLDER = 'uploads'
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-os.makedirs(UPLOAD_FOLDER, exist_ok=True) # 폴더가 없으면 자동 생성
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
 
 def load_menu():
     if os.path.exists(MENU_FILE):
-        with open(MENU_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
+        try:
+            with open(MENU_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if data:
+                return data
+        except Exception:
+            pass
     return [
         {"id": 1, "name": "나래 하이볼", "subtitle": "깔끔하고 시원한 위스키 하이볼", "description": "산토리 위스키 45ml, 탄산수 120ml", "img": ""},
         {"id": 2, "name": "어쿠스틱 드링크", "subtitle": "달콤하고 부드러운 과일 칵테일", "description": "보드카 30ml, 크랜베리 주스 60ml", "img": ""},
     ]
 
+
 def save_menu(menu):
     with open(MENU_FILE, 'w', encoding='utf-8') as f:
         json.dump(menu, f, ensure_ascii=False, indent=2)
 
+
+def send_bark(title, body):
+    """Bark로 아이폰에 푸시 알림 전송. 성공 여부를 반환."""
+    if not BARK_KEY:
+        print("BARK_KEY 환경 변수가 없습니다.")
+        return False
+    try:
+        r = requests.post(
+            "https://api.day.app/push",
+            json={
+                "device_key": BARK_KEY,
+                "title": title,
+                "body": body,
+                "group": "calli-bar",
+                "sound": "bell",
+                "level": "timeSensitive",
+            },
+            timeout=10,
+        )
+        print("Bark 응답:", r.status_code, r.text[:200])
+        return r.status_code == 200
+    except Exception as e:
+        print("Bark 전송 실패:", e)
+        return False
+
+
 # ==========================================
-# ⭐️ 라우팅
+# 라우팅
 # ==========================================
 @app.route('/')
 def index():
     menu = load_menu()
-    # 손님에게는 레시피(description)를 숨기고 전달
+    # 손님에게는 레시피(description)를 숨김
     public_menu = [{"id": m["id"], "name": m["name"], "subtitle": m.get("subtitle", ""), "img": m.get("img", "")} for m in menu]
     return render_template_string(INDEX_HTML, menu_json=json.dumps(public_menu, ensure_ascii=False))
 
+
 @app.route('/order', methods=['POST'])
 def order():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     menu = load_menu()
-    
-    try:
-        message = "🔔 *새로운 주문이 들어왔습니다!*\n\n"
-        for item in data['items']:
-            original = next((m for m in menu if m['id'] == item['id']), None)
-            recipe = original.get('description', '레시피 없음') if original else '레시피 없음'
-            message += f"▪️ *{item['name']}* x {item['qty']}개\n"
-            message += f"   ㄴ `{recipe}`\n\n"
-        message += f"💰 총 {data['total']}개 주문"
-        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"})
-    except Exception as e:
-        print(f"❌ 텔레그램 전송 실패: {e}")
+
+    lines = []
+    total = 0
+    for item in data.get('items', []):
+        original = next((m for m in menu if m['id'] == item.get('id')), None)
+        if not original:
+            continue
+        try:
+            qty = int(item.get('qty', 0))
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        total += qty
+        recipe = original.get('description') or '레시피 없음'
+        lines.append(f"▪ {original['name']} x {qty}\n  {recipe}")
+
+    if not lines:
+        return jsonify({"status": "empty"}), 400
+
+    body = "\n\n".join(lines)
+    send_bark(f"새 주문! 총 {total}잔", body)
     return jsonify({"status": "success"})
+
 
 @app.route('/login', methods=['POST'])
 def login():
     if request.form.get('pin') == ADMIN_PIN:
         session['admin'] = True
         return redirect(url_for('admin'))
-    return "<script>alert('❌ 핀번호 오류'); history.back();</script>"
+    return "<script>alert('핀번호 오류'); history.back();</script>"
+
 
 @app.route('/logout')
 def logout():
     session.pop('admin', None)
     return redirect(url_for('index'))
+
+
+@app.route('/bark-test')
+def bark_test():
+    if not session.get('admin'):
+        return redirect(url_for('index'))
+    ok = send_bark("테스트 알림", "Bark 연결 성공! 주문이 들어오면 이렇게 와요.")
+    msg = "알림을 보냈어요. 폰을 확인해 보세요." if ok else "전송 실패. BARK_KEY 환경 변수를 확인하세요."
+    return f"<script>alert('{msg}'); location.href='/admin';</script>"
+
 
 @app.route('/admin', methods=['GET', 'POST'])
 def admin():
@@ -82,57 +133,55 @@ def admin():
         return redirect(url_for('index'))
 
     menu = load_menu()
-    
+
     if request.method == 'POST':
         action = request.form.get('action')
-        
+
         if action == 'add':
             name = request.form.get('name')
             subtitle = request.form.get('subtitle')
             description = request.form.get('description')
-            
-            # ⭐️ 이미지 업로드 처리
+
             img_file = request.files.get('img_file')
             img_url = ""
             if img_file and img_file.filename != "":
-                filename = secure_filename(img_file.filename)
-                # 파일명 충돌 방지를 위해 랜덤 접두사 추가
+                filename = secure_filename(img_file.filename) or "image.jpg"
                 unique_filename = f"{os.urandom(4).hex()}_{filename}"
                 img_file.save(os.path.join(app.config['UPLOAD_FOLDER'], unique_filename))
                 img_url = f"/uploads/{unique_filename}"
-            
+
             new_id = max([m['id'] for m in menu], default=0) + 1
             menu.append({"id": new_id, "name": name, "subtitle": subtitle, "description": description, "img": img_url})
-        
+
         elif action == 'delete':
             item_id = int(request.form.get('id'))
             menu = [m for m in menu if m['id'] != item_id]
-        
+
         elif action == 'move_up':
             item_id = int(request.form.get('id'))
             idx = next(i for i, m in enumerate(menu) if m['id'] == item_id)
             if idx > 0:
-                menu[idx], menu[idx-1] = menu[idx-1], menu[idx]
-        
+                menu[idx], menu[idx - 1] = menu[idx - 1], menu[idx]
+
         elif action == 'move_down':
             item_id = int(request.form.get('id'))
             idx = next(i for i, m in enumerate(menu) if m['id'] == item_id)
             if idx < len(menu) - 1:
-                menu[idx], menu[idx+1] = menu[idx+1], menu[idx]
-                
+                menu[idx], menu[idx + 1] = menu[idx + 1], menu[idx]
+
         save_menu(menu)
         return redirect(url_for('admin'))
-    
+
     return render_template_string(ADMIN_HTML, menu=menu)
 
-# ⭐️ 이미지 파일 서빙 라우트 (업로드된 이미지를 보여주기 위함)
+
 @app.route('/uploads/<filename>')
 def uploaded_file(filename):
-    from flask import send_from_directory
     return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
 
+
 # ==========================================
-# ⭐️ HTML 템플릿 (메인 화면)
+# 메인 화면 HTML
 # ==========================================
 INDEX_HTML = """
 <!DOCTYPE html>
@@ -149,22 +198,18 @@ INDEX_HTML = """
         .header { text-align: center; padding: 40px 20px; }
         .logo { width: 80px; height: 80px; background: #8bc34a; border-radius: 50%; margin: 0 auto 15px; display: flex; justify-content: center; align-items: center; font-size: 40px; }
         .header h1 { font-size: 1.5rem; color: #333; font-weight: 800; }
-        
         .menu-list { padding: 0 20px; display: flex; flex-direction: column; gap: 15px; }
         .menu-item { background: white; border-radius: 12px; padding: 15px; display: flex; align-items: center; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
-        .menu-img { width: 60px; height: 60px; border-radius: 8px; object-fit: cover; background: #eee; margin-right: 15px; }
-        .menu-info { flex: 1; }
+        .menu-img { width: 60px; height: 60px; border-radius: 8px; object-fit: cover; background: #eee; margin-right: 15px; flex-shrink: 0; }
+        .menu-info { flex: 1; min-width: 0; }
         .menu-name { font-size: 1rem; font-weight: 600; color: #333; }
         .menu-subtitle { font-size: 0.75rem; color: #888; margin-top: 2px; }
-        
         .qty-control { display: flex; align-items: center; gap: 10px; background: #f5f5f5; border-radius: 20px; padding: 5px; }
         .qty-btn { width: 30px; height: 30px; border-radius: 50%; border: none; background: white; font-size: 1.2rem; font-weight: bold; color: #333; display: flex; justify-content: center; align-items: center; box-shadow: 0 1px 3px rgba(0,0,0,0.1); cursor: pointer; }
         .qty-num { width: 20px; text-align: center; font-weight: bold; font-size: 1rem; }
-        
         .bottom-bar { position: fixed; bottom: 0; width: 100%; max-width: 480px; background: white; padding: 15px 20px; box-shadow: 0 -2px 10px rgba(0,0,0,0.05); display: flex; justify-content: center; z-index: 100; }
         .order-btn { width: 100%; padding: 18px; border-radius: 12px; border: none; font-size: 1.1rem; font-weight: bold; color: white; background: #ccc; transition: background 0.3s; cursor: not-allowed; }
         .order-btn.active { background: #e94560; cursor: pointer; box-shadow: 0 4px 15px rgba(233, 69, 96, 0.3); }
-
         .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.7); z-index: 1000; justify-content: center; align-items: center; }
         .modal-box { background: white; padding: 30px; border-radius: 15px; text-align: center; width: 300px; }
         .pin-input { width: 100%; padding: 15px; font-size: 1.5rem; text-align: center; letter-spacing: 10px; border: 2px solid #ddd; border-radius: 10px; margin-bottom: 20px; }
@@ -184,14 +229,14 @@ INDEX_HTML = """
     </div>
     <div class="menu-list" id="menuList"></div>
     <div class="bottom-bar">
-        <button class="order-btn" id="orderBtn" onclick="submitOrder()">주문하기 (0개)</button>
+        <button class="order-btn" id="orderBtn" onclick="submitOrder()" disabled>주문하기 (0개)</button>
     </div>
 </div>
 
 <div class="modal-overlay" id="adminModal">
     <div class="modal-box">
         <h2>🔒 관리자 인증</h2>
-        <input type="password" id="pinInput" class="pin-input" maxlength="4" placeholder="****">
+        <input type="password" id="pinInput" class="pin-input" maxlength="4" inputmode="numeric" placeholder="****">
         <div class="modal-btns">
             <button class="modal-btn btn-cancel" onclick="closeAdminModal()">취소</button>
             <button class="modal-btn btn-confirm" onclick="checkPin()">확인</button>
@@ -208,21 +253,23 @@ INDEX_HTML = """
     let cart = {};
     let totalItems = 0;
 
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
     function renderMenu() {
         const list = document.getElementById('menuList');
         list.innerHTML = '';
         menuData.forEach(item => {
             const qty = cart[item.id] || 0;
-            // ⭐️ 이미지가 없으면 기본 이미지 표시
             const imgSrc = item.img ? item.img : 'https://via.placeholder.com/60?text=No+Image';
-            
             const div = document.createElement('div');
             div.className = 'menu-item';
             div.innerHTML = `
-                <img src="${imgSrc}" class="menu-img">
+                <img src="${esc(imgSrc)}" class="menu-img">
                 <div class="menu-info">
-                    <div class="menu-name">${item.name}</div>
-                    <div class="menu-subtitle">${item.subtitle}</div>
+                    <div class="menu-name">${esc(item.name)}</div>
+                    <div class="menu-subtitle">${esc(item.subtitle)}</div>
                 </div>
                 <div class="qty-control">
                     <button class="qty-btn" onclick="changeQty(${item.id}, -1)">-</button>
@@ -257,14 +304,16 @@ INDEX_HTML = """
 
     function submitOrder() {
         if (totalItems === 0) return;
+        const btn = document.getElementById('orderBtn');
+        btn.disabled = true;
         const orderItems = menuData.filter(item => cart[item.id] > 0).map(item => ({
-            id: item.id, name: item.name, qty: cart[item.id]
+            id: item.id, qty: cart[item.id]
         }));
 
         fetch('/order', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ items: orderItems, total: totalItems })
+            body: JSON.stringify({ items: orderItems })
         })
         .then(res => res.json())
         .then(data => {
@@ -273,7 +322,7 @@ INDEX_HTML = """
             renderMenu();
             updateOrderButton();
         })
-        .catch(err => alert("❌ 오류 발생"));
+        .catch(err => { alert("❌ 오류가 발생했습니다."); updateOrderButton(); });
     }
 
     function openAdminModal() {
@@ -297,7 +346,7 @@ INDEX_HTML = """
 """
 
 # ==========================================
-# ⭐️ 관리자 HTML 템플릿 (가격 제거 + 이미지 업로드)
+# 관리자 화면 HTML
 # ==========================================
 ADMIN_HTML = """
 <!DOCTYPE html>
@@ -310,13 +359,13 @@ ADMIN_HTML = """
         body { font-family: sans-serif; background: #f0f0f0; padding: 20px; }
         .container { max-width: 600px; margin: 0 auto; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
         h1 { margin-bottom: 20px; font-size: 1.5rem; }
-        .logout { float: right; font-size: 0.8rem; color: #dc3545; text-decoration: underline; cursor: pointer; }
-        
+        .top-links { float: right; font-size: 0.8rem; }
+        .top-links a { margin-left: 10px; color: #dc3545; text-decoration: underline; }
+        .top-links a.test { color: #007bff; }
         .fab { position: fixed; bottom: 30px; right: 30px; width: 60px; height: 60px; border-radius: 50%; background: #007bff; color: white; font-size: 2rem; border: none; box-shadow: 0 4px 15px rgba(0,123,255,0.4); cursor: pointer; display: flex; justify-content: center; align-items: center; }
-        
         ul { list-style: none; padding: 0; }
-        li { display: flex; justify-content: space-between; align-items: center; padding: 15px 0; border-bottom: 1px solid #eee; }
-        .item-info { flex: 1; margin-left: 10px; }
+        li { display: flex; justify-content: space-between; align-items: center; padding: 15px 0; border-bottom: 1px solid #eee; gap: 10px; }
+        .item-info { flex: 1; min-width: 0; }
         .item-name { font-weight: bold; font-size: 1rem; }
         .item-subtitle { font-size: 0.8rem; color: #666; }
         .item-recipe { font-size: 0.75rem; color: #aaa; font-style: italic; }
@@ -324,27 +373,14 @@ ADMIN_HTML = """
         button { padding: 8px 12px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }
         .delete { background: #dc3545; color: white; }
         .move { background: #6c757d; color: white; font-size: 1rem; }
-        
         .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); justify-content: center; align-items: center; z-index: 1000; }
         .modal-content { background: white; padding: 25px; border-radius: 10px; width: 90%; max-width: 400px; }
         .modal-content h2 { margin-bottom: 15px; font-size: 1.2rem; }
-        .modal-content input, .modal-content textarea { width: 100%; padding: 10px; margin-bottom: 10px; border: 1px solid #ddd; border-radius: 5px; box-sizing: border-box; }
+        .modal-content input, .modal-content textarea { width: 100%; padding: 10px; margin-bottom: 10px; border: 1px solid #ddd; border-radius: 5px; box-sizing: border-box; font-size: 16px; }
         .modal-content textarea { height: 80px; resize: none; }
-        
-        /* ⭐️ 이미지 업로드 UI */
-        .file-upload-wrapper {
-            border: 2px dashed #ccc;
-            border-radius: 10px;
-            padding: 20px;
-            text-align: center;
-            cursor: pointer;
-            margin-bottom: 10px;
-            background: #f9f9f9;
-        }
-        .file-upload-wrapper:hover { background: #f0f0f0; }
+        .file-upload-wrapper { border: 2px dashed #ccc; border-radius: 10px; padding: 20px; text-align: center; cursor: pointer; margin-bottom: 10px; background: #f9f9f9; }
         .file-upload-wrapper input[type="file"] { display: none; }
         .preview-img { max-width: 100%; max-height: 150px; margin-top: 10px; border-radius: 5px; display: none; }
-        
         .modal-btns { display: flex; gap: 10px; justify-content: flex-end; }
         .btn-cancel { background: #eee; color: #555; }
         .btn-submit { background: #007bff; color: white; }
@@ -352,9 +388,12 @@ ADMIN_HTML = """
 </head>
 <body>
     <div class="container">
-        <span class="logout" onclick="location.href='/logout'">로그아웃</span>
-        <h1>🍸 Calli's Bar 메뉴 관리자</h1>
-        
+        <span class="top-links">
+            <a class="test" href="/bark-test">알림 테스트</a>
+            <a href="/logout">로그아웃</a>
+        </span>
+        <h1>🍸 Calli's Bar 관리자</h1>
+
         <ul>
             {% for item in menu %}
             <li>
@@ -379,7 +418,7 @@ ADMIN_HTML = """
                         <input type="hidden" name="id" value="{{ item.id }}">
                         <button type="submit" class="move">▼</button>
                     </form>
-                    <form method="POST" style="display:inline;">
+                    <form method="POST" style="display:inline;" onsubmit="return confirm('삭제할까요?');">
                         <input type="hidden" name="action" value="delete">
                         <input type="hidden" name="id" value="{{ item.id }}">
                         <button type="submit" class="delete">🗑️</button>
@@ -399,16 +438,13 @@ ADMIN_HTML = """
             <form method="POST" enctype="multipart/form-data">
                 <input type="hidden" name="action" value="add">
                 <input type="text" name="name" placeholder="칵테일 이름 (필수)" required>
-                <input type="text" name="subtitle" placeholder="부제목 (고객용 설명)">
-                <textarea name="description" placeholder="레시피 (관리자용, 주문 시 텔레그램 전송)"></textarea>
-                
-                <!-- ⭐️ 이미지 업로드 UI -->
+                <input type="text" name="subtitle" placeholder="부제목 (손님에게 보이는 설명)">
+                <textarea name="description" placeholder="레시피 (나만 보임, 주문 알림에 같이 옴)"></textarea>
                 <div class="file-upload-wrapper" onclick="document.getElementById('img_file').click()">
-                    <div id="upload-text">📸 클릭해서 이미지 선택</div>
+                    <div id="upload-text">📸 눌러서 사진 선택</div>
                     <img id="preview" class="preview-img">
                     <input type="file" name="img_file" id="img_file" accept="image/*" onchange="previewImage(this)">
                 </div>
-
                 <div class="modal-btns">
                     <button type="button" class="btn-cancel" onclick="closeAddModal()">취소</button>
                     <button type="submit" class="btn-submit">추가하기</button>
@@ -420,12 +456,9 @@ ADMIN_HTML = """
     <script>
         function openAddModal() { document.getElementById('addModal').style.display = 'flex'; }
         function closeAddModal() { document.getElementById('addModal').style.display = 'none'; }
-        
-        // ⭐️ 이미지 미리보기 기능
         function previewImage(input) {
             const preview = document.getElementById('preview');
             const uploadText = document.getElementById('upload-text');
-            
             if (input.files && input.files[0]) {
                 const reader = new FileReader();
                 reader.onload = function(e) {
@@ -442,4 +475,5 @@ ADMIN_HTML = """
 """
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host='0.0.0.0', port=port, debug=False)
