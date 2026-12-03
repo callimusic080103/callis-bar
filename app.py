@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import time
+from datetime import timedelta
 from urllib.parse import urlparse, unquote
 import requests
 
@@ -15,6 +16,8 @@ app = Flask(__name__)
 BARK_KEY = os.environ.get("BARK_KEY", "")
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "0907")
 app.secret_key = os.environ.get("SECRET_KEY", "change-me-please")
+# 관리자 로그인 유지 기간 (브라우저를 닫거나 오래 둬도 30일간 유지)
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 
 # 메뉴를 영구 저장할 DB 주소 (Neon). 없으면 menu.json 파일에 저장(임시, 재시작 시 초기화)
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
@@ -173,9 +176,16 @@ def order():
 @app.route('/login', methods=['POST'])
 def login():
     if request.form.get('pin') == ADMIN_PIN:
+        session.permanent = True
         session['admin'] = True
         return redirect(url_for('admin'))
     return "<script>alert('핀번호 오류'); history.back();</script>"
+
+
+@app.route('/ping')
+def ping():
+    # 관리자 화면이 열려 있는 동안 서버가 잠들지 않게 주기적으로 호출됨 (DB는 건드리지 않음)
+    return "ok"
 
 
 @app.route('/logout')
@@ -216,6 +226,20 @@ def admin():
             new_id = max([m['id'] for m in menu], default=0) + 1
             menu.append({"id": new_id, "name": name, "subtitle": subtitle, "description": description, "img": img_data})
 
+        elif action == 'edit':
+            item_id = int(request.form.get('id'))
+            target = next((m for m in menu if m['id'] == item_id), None)
+            if target:
+                target['name'] = request.form.get('name') or target['name']
+                target['subtitle'] = request.form.get('subtitle', '')
+                target['description'] = request.form.get('description', '')
+                img_data = request.form.get('img_data', '')
+                if img_data.startswith(ALLOWED_IMG_PREFIXES) and len(img_data) < 1_500_000:
+                    target['img'] = img_data          # 새 사진으로 교체
+                elif request.form.get('remove_img') == '1':
+                    target['img'] = ""                # 사진 삭제
+                # 아무것도 안 건드리면 기존 사진 유지
+
         elif action == 'delete':
             item_id = int(request.form.get('id'))
             menu = [m for m in menu if m['id'] != item_id]
@@ -233,10 +257,16 @@ def admin():
                 menu[idx], menu[idx + 1] = menu[idx + 1], menu[idx]
 
         save_menu(menu)
+        if action in ('add', 'edit'):
+            # saved=1 은 "저장 성공"을 브라우저에 알려서 임시저장본을 지우게 함
+            return redirect(url_for('admin', saved=1))
         return redirect(url_for('admin'))
 
     view = [dict(m, thumb=thumb_url(m)) for m in menu]
-    return render_template_string(ADMIN_HTML, menu=view)
+    # 수정 창에 채워 넣을 가벼운 데이터 (사진 원본은 제외)
+    items = [{"id": m["id"], "name": m.get("name", ""), "subtitle": m.get("subtitle", ""),
+              "description": m.get("description", ""), "thumb": m["thumb"]} for m in view]
+    return render_template_string(ADMIN_HTML, menu=view, items=items)
 
 
 @app.route('/img/<int:item_id>')
@@ -446,6 +476,7 @@ ADMIN_HTML = """
         button { padding: 8px 12px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }
         .delete { background: #dc3545; color: white; }
         .move { background: #6c757d; color: white; font-size: 1rem; }
+        .edit { background: #28a745; color: white; }
         .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); justify-content: center; align-items: center; z-index: 1000; }
         .modal-content { background: white; padding: 25px; border-radius: 10px; width: 90%; max-width: 400px; }
         .modal-content h2 { margin-bottom: 15px; font-size: 1.2rem; }
@@ -481,6 +512,7 @@ ADMIN_HTML = """
                     <div class="item-recipe">(비밀) {{ item.description }}</div>
                 </div>
                 <div class="actions">
+                    <button type="button" class="edit" onclick="openEditModal({{ item.id }})">✏️</button>
                     <form method="POST" style="display:inline;">
                         <input type="hidden" name="action" value="move_up">
                         <input type="hidden" name="id" value="{{ item.id }}">
@@ -507,29 +539,145 @@ ADMIN_HTML = """
 
     <div class="modal" id="addModal">
         <div class="modal-content">
-            <h2>새 메뉴 추가</h2>
+            <h2 id="modalTitle">새 메뉴 추가</h2>
             <form method="POST" id="addForm">
-                <input type="hidden" name="action" value="add">
-                <input type="text" name="name" placeholder="칵테일 이름 (필수)" required>
-                <input type="text" name="subtitle" placeholder="부제목 (손님에게 보이는 설명)">
-                <textarea name="description" placeholder="레시피 (나만 보임, 주문 알림에 같이 옴)"></textarea>
+                <input type="hidden" name="action" id="formAction" value="add">
+                <input type="hidden" name="id" id="formId" value="">
+                <input type="text" name="name" id="f_name" placeholder="칵테일 이름 (필수)" required>
+                <input type="text" name="subtitle" id="f_subtitle" placeholder="부제목 (손님에게 보이는 설명)">
+                <textarea name="description" id="f_description" placeholder="레시피 (나만 보임, 주문 알림에 같이 옴)"></textarea>
                 <div class="file-upload-wrapper" onclick="document.getElementById('img_file').click()">
                     <div id="upload-text">📸 눌러서 사진 선택</div>
                     <img id="preview" class="preview-img">
                     <input type="file" id="img_file" accept="image/*" onchange="previewImage(this)">
                     <input type="hidden" name="img_data" id="img_data">
                 </div>
+                <label id="removeRow" style="display:none; margin-bottom:10px; font-size:0.9rem;">
+                    <input type="checkbox" name="remove_img" value="1" id="f_remove" style="width:auto; margin:0 6px 0 0;">현재 사진 삭제
+                </label>
                 <div class="modal-btns">
-                    <button type="button" class="btn-cancel" onclick="closeAddModal()">취소</button>
-                    <button type="submit" class="btn-submit">추가하기</button>
+                    <button type="button" class="btn-cancel" onclick="closeAddModal(true)">취소</button>
+                    <button type="submit" class="btn-submit" id="submitBtn">추가하기</button>
                 </div>
             </form>
         </div>
     </div>
 
     <script>
-        function openAddModal() { document.getElementById('addModal').style.display = 'flex'; }
-        function closeAddModal() { document.getElementById('addModal').style.display = 'none'; }
+        const ITEMS = {{ items|tojson }};
+        let mode = 'add';
+        let editId = null;
+        const $ = (id) => document.getElementById(id);
+
+        function draftKey() { return mode === 'add' ? 'draft_add' : 'draft_edit_' + editId; }
+
+        function showPreview(src) {
+            const p = $('preview');
+            if (src) {
+                p.src = src;
+                p.style.display = 'block';
+                $('upload-text').style.display = 'none';
+            } else {
+                p.removeAttribute('src');
+                p.style.display = 'none';
+                $('upload-text').style.display = 'block';
+            }
+        }
+
+        // 쓰던 내용을 폰 브라우저에 임시저장 (새로고침/탭 재로딩에도 남음)
+        function saveDraft() {
+            if ($('addModal').style.display !== 'flex') return;
+            try {
+                localStorage.setItem(draftKey(), JSON.stringify({
+                    name: $('f_name').value,
+                    subtitle: $('f_subtitle').value,
+                    description: $('f_description').value,
+                    img_data: $('img_data').value,
+                    remove: $('f_remove').checked
+                }));
+            } catch (e) {}
+        }
+
+        function loadDraft() {
+            try { return JSON.parse(localStorage.getItem(draftKey()) || 'null'); } catch (e) { return null; }
+        }
+
+        function openModal(newMode, id) {
+            mode = newMode;
+            editId = id || null;
+            const item = id ? ITEMS.find(x => x.id === id) : null;
+            if (newMode === 'edit' && !item) return;
+            $('modalTitle').innerText = item ? '메뉴 수정' : '새 메뉴 추가';
+            $('submitBtn').innerText = item ? '저장하기' : '추가하기';
+            $('formAction').value = item ? 'edit' : 'add';
+            $('formId').value = item ? item.id : '';
+            $('removeRow').style.display = (item && item.thumb) ? 'block' : 'none';
+
+            const d = loadDraft();
+            $('f_name').value = d ? d.name : (item ? item.name : '');
+            $('f_subtitle').value = d ? d.subtitle : (item ? item.subtitle : '');
+            $('f_description').value = d ? d.description : (item ? item.description : '');
+            $('img_data').value = d ? (d.img_data || '') : '';
+            $('f_remove').checked = d ? !!d.remove : false;
+            $('img_file').value = '';
+
+            let src = $('img_data').value;
+            if (!src && item && item.thumb && !$('f_remove').checked) src = item.thumb;
+            showPreview(src);
+
+            $('addModal').style.display = 'flex';
+            try { localStorage.setItem('open_modal', JSON.stringify({ mode: mode, id: editId })); } catch (e) {}
+        }
+
+        function openAddModal() { openModal('add'); }
+        function openEditModal(id) { openModal('edit', id); }
+
+        function closeAddModal(discard) {
+            if (discard) {
+                try { localStorage.removeItem(draftKey()); } catch (e) {}
+            }
+            try { localStorage.removeItem('open_modal'); } catch (e) {}
+            $('addModal').style.display = 'none';
+        }
+
+        ['f_name', 'f_subtitle', 'f_description'].forEach(id => $(id).addEventListener('input', saveDraft));
+        $('f_remove').addEventListener('change', saveDraft);
+        document.addEventListener('visibilitychange', saveDraft);
+        window.addEventListener('pagehide', saveDraft);
+
+        // 저장 버튼을 누르면 "저장 성공 확인 전까지" 임시저장본을 남겨둠
+        $('addForm').addEventListener('submit', function () {
+            saveDraft();
+            try { localStorage.setItem('pending_clear', draftKey()); } catch (e) {}
+        });
+
+        // 열려 있는 동안 서버가 잠들지 않게 4분마다 깨움
+        setInterval(function () { fetch('/ping').catch(function () {}); }, 4 * 60 * 1000);
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) fetch('/ping').catch(function () {});
+        });
+
+        // 페이지가 열릴 때: 저장 성공 직후면 임시저장 삭제, 아니면 쓰던 창 복원
+        (function init() {
+            try {
+                if (new URLSearchParams(location.search).get('saved')) {
+                    const k = localStorage.getItem('pending_clear');
+                    if (k) localStorage.removeItem(k);
+                    localStorage.removeItem('pending_clear');
+                    localStorage.removeItem('open_modal');
+                    history.replaceState(null, '', location.pathname);
+                    return;
+                }
+                const om = JSON.parse(localStorage.getItem('open_modal') || 'null');
+                if (om) {
+                    if (om.mode === 'edit' && !ITEMS.find(x => x.id === om.id)) {
+                        localStorage.removeItem('open_modal');
+                    } else {
+                        openModal(om.mode, om.id);
+                    }
+                }
+            } catch (e) {}
+        })();
         // 사진을 400px 이하로 줄여서 저장 (용량 절약)
         function previewImage(input) {
             const preview = document.getElementById('preview');
@@ -551,6 +699,8 @@ ADMIN_HTML = """
                 preview.src = data;
                 preview.style.display = 'block';
                 uploadText.style.display = 'none';
+                $('f_remove').checked = false;
+                saveDraft();
                 URL.revokeObjectURL(url);
             };
             img.onerror = function() { alert('이 사진은 불러올 수 없어요. 다른 사진을 선택해 주세요.'); };
