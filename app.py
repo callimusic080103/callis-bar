@@ -1,8 +1,11 @@
-from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_from_directory
+from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, Response, abort
+import base64
+import hashlib
 import json
 import os
+import time
+from urllib.parse import urlparse, unquote
 import requests
-from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 
@@ -13,14 +16,74 @@ BARK_KEY = os.environ.get("BARK_KEY", "")
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "0907")
 app.secret_key = os.environ.get("SECRET_KEY", "change-me-please")
 
+# 메뉴를 영구 저장할 DB 주소 (Neon). 없으면 menu.json 파일에 저장(임시, 재시작 시 초기화)
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 MENU_FILE = 'menu.json'
-UPLOAD_FOLDER = 'uploads'
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+app.config['MAX_FORM_MEMORY_SIZE'] = 5_000_000
+
+ALLOWED_IMG_PREFIXES = (
+    "data:image/jpeg;base64,",
+    "data:image/png;base64,",
+    "data:image/webp;base64,",
+)
+
+
+def db_connect():
+    import pg8000.native
+    u = urlparse(DATABASE_URL)
+    return pg8000.native.Connection(
+        user=unquote(u.username or ""),
+        password=unquote(u.password or ""),
+        host=u.hostname,
+        port=u.port or 5432,
+        database=(u.path or "/").lstrip("/"),
+        ssl_context=True,
+        timeout=15,
+    )
+
+
+def db_run(fn):
+    """DB 연결 후 fn(conn) 실행. 잠든 DB가 깨어나는 시간을 고려해 최대 3번 재시도."""
+    last = None
+    for _ in range(3):
+        try:
+            conn = db_connect()
+            try:
+                conn.run("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+                return fn(conn)
+            finally:
+                conn.close()
+        except Exception as e:
+            last = e
+            print("DB 오류, 재시도:", e)
+            time.sleep(1.5)
+    raise last
+
+
+def db_get(key):
+    rows = db_run(lambda c: c.run("SELECT v FROM kv WHERE k = :k", k=key))
+    return rows[0][0] if rows else None
+
+
+def db_set(key, value):
+    db_run(lambda c: c.run(
+        "INSERT INTO kv (k, v) VALUES (:k, :v) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+        k=key, v=value))
+
+
+def thumb_url(m):
+    img = m.get("img", "")
+    if img.startswith("data:image/"):
+        return f"/img/{m['id']}?v={hashlib.md5(img.encode()).hexdigest()[:8]}"
+    return ""
 
 
 def load_menu():
-    if os.path.exists(MENU_FILE):
+    if DATABASE_URL:
+        raw = db_get("menu")
+        if raw is not None:
+            return json.loads(raw)
+    elif os.path.exists(MENU_FILE):
         try:
             with open(MENU_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
@@ -35,6 +98,9 @@ def load_menu():
 
 
 def save_menu(menu):
+    if DATABASE_URL:
+        db_set("menu", json.dumps(menu, ensure_ascii=False))
+        return
     with open(MENU_FILE, 'w', encoding='utf-8') as f:
         json.dump(menu, f, ensure_ascii=False, indent=2)
 
@@ -71,7 +137,7 @@ def send_bark(title, body):
 def index():
     menu = load_menu()
     # 손님에게는 레시피(description)를 숨김
-    public_menu = [{"id": m["id"], "name": m["name"], "subtitle": m.get("subtitle", ""), "img": m.get("img", "")} for m in menu]
+    public_menu = [{"id": m["id"], "name": m["name"], "subtitle": m.get("subtitle", ""), "img": thumb_url(m)} for m in menu]
     return render_template_string(INDEX_HTML, menu_json=json.dumps(public_menu, ensure_ascii=False))
 
 
@@ -142,16 +208,13 @@ def admin():
             subtitle = request.form.get('subtitle')
             description = request.form.get('description')
 
-            img_file = request.files.get('img_file')
-            img_url = ""
-            if img_file and img_file.filename != "":
-                filename = secure_filename(img_file.filename) or "image.jpg"
-                unique_filename = f"{os.urandom(4).hex()}_{filename}"
-                img_file.save(os.path.join(app.config['UPLOAD_FOLDER'], unique_filename))
-                img_url = f"/uploads/{unique_filename}"
+            # 사진은 브라우저에서 작게 줄인 뒤 글자 데이터(base64)로 넘어옴
+            img_data = request.form.get('img_data', '')
+            if not (img_data.startswith(ALLOWED_IMG_PREFIXES) and len(img_data) < 1_500_000):
+                img_data = ""
 
             new_id = max([m['id'] for m in menu], default=0) + 1
-            menu.append({"id": new_id, "name": name, "subtitle": subtitle, "description": description, "img": img_url})
+            menu.append({"id": new_id, "name": name, "subtitle": subtitle, "description": description, "img": img_data})
 
         elif action == 'delete':
             item_id = int(request.form.get('id'))
@@ -172,12 +235,22 @@ def admin():
         save_menu(menu)
         return redirect(url_for('admin'))
 
-    return render_template_string(ADMIN_HTML, menu=menu)
+    view = [dict(m, thumb=thumb_url(m)) for m in menu]
+    return render_template_string(ADMIN_HTML, menu=view)
 
 
-@app.route('/uploads/<filename>')
-def uploaded_file(filename):
-    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+@app.route('/img/<int:item_id>')
+def item_image(item_id):
+    menu = load_menu()
+    m = next((x for x in menu if x['id'] == item_id), None)
+    data = (m or {}).get('img', '')
+    if not data.startswith(ALLOWED_IMG_PREFIXES):
+        abort(404)
+    header, b64 = data.split(',', 1)
+    mime = header[5:].split(';')[0]
+    resp = Response(base64.b64decode(b64), mimetype=mime)
+    resp.headers['Cache-Control'] = 'public, max-age=86400'
+    return resp
 
 
 # ==========================================
@@ -397,8 +470,8 @@ ADMIN_HTML = """
         <ul>
             {% for item in menu %}
             <li>
-                {% if item.img %}
-                <img src="{{ item.img }}" style="width:50px; height:50px; border-radius:5px; object-fit:cover;">
+                {% if item.thumb %}
+                <img src="{{ item.thumb }}" style="width:50px; height:50px; border-radius:5px; object-fit:cover;">
                 {% else %}
                 <div style="width:50px; height:50px; border-radius:5px; background:#eee; display:flex; justify-content:center; align-items:center; font-size:10px; color:#999;">No Img</div>
                 {% endif %}
@@ -435,7 +508,7 @@ ADMIN_HTML = """
     <div class="modal" id="addModal">
         <div class="modal-content">
             <h2>새 메뉴 추가</h2>
-            <form method="POST" enctype="multipart/form-data">
+            <form method="POST" id="addForm">
                 <input type="hidden" name="action" value="add">
                 <input type="text" name="name" placeholder="칵테일 이름 (필수)" required>
                 <input type="text" name="subtitle" placeholder="부제목 (손님에게 보이는 설명)">
@@ -443,7 +516,8 @@ ADMIN_HTML = """
                 <div class="file-upload-wrapper" onclick="document.getElementById('img_file').click()">
                     <div id="upload-text">📸 눌러서 사진 선택</div>
                     <img id="preview" class="preview-img">
-                    <input type="file" name="img_file" id="img_file" accept="image/*" onchange="previewImage(this)">
+                    <input type="file" id="img_file" accept="image/*" onchange="previewImage(this)">
+                    <input type="hidden" name="img_data" id="img_data">
                 </div>
                 <div class="modal-btns">
                     <button type="button" class="btn-cancel" onclick="closeAddModal()">취소</button>
@@ -456,18 +530,31 @@ ADMIN_HTML = """
     <script>
         function openAddModal() { document.getElementById('addModal').style.display = 'flex'; }
         function closeAddModal() { document.getElementById('addModal').style.display = 'none'; }
+        // 사진을 400px 이하로 줄여서 저장 (용량 절약)
         function previewImage(input) {
             const preview = document.getElementById('preview');
             const uploadText = document.getElementById('upload-text');
-            if (input.files && input.files[0]) {
-                const reader = new FileReader();
-                reader.onload = function(e) {
-                    preview.src = e.target.result;
-                    preview.style.display = 'block';
-                    uploadText.style.display = 'none';
-                }
-                reader.readAsDataURL(input.files[0]);
-            }
+            const hidden = document.getElementById('img_data');
+            hidden.value = '';
+            if (!(input.files && input.files[0])) return;
+            const url = URL.createObjectURL(input.files[0]);
+            const img = new Image();
+            img.onload = function() {
+                const max = 400;
+                const scale = Math.min(1, max / Math.max(img.width, img.height));
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.round(img.width * scale);
+                canvas.height = Math.round(img.height * scale);
+                canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+                const data = canvas.toDataURL('image/jpeg', 0.8);
+                hidden.value = data;
+                preview.src = data;
+                preview.style.display = 'block';
+                uploadText.style.display = 'none';
+                URL.revokeObjectURL(url);
+            };
+            img.onerror = function() { alert('이 사진은 불러올 수 없어요. 다른 사진을 선택해 주세요.'); };
+            img.src = url;
         }
     </script>
 </body>
